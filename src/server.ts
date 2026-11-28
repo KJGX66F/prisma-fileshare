@@ -1,20 +1,26 @@
 // 文件分享站 — Prisma Compute 免费档演示项目
-// 上传的文件存在 Prisma Postgres 里（免费 2GB），生成分享链接，别人点开就能下载。
+// 文件本体存在 Prisma 的 S3 桶存储里，文件名/大小等信息存在 Postgres 里。
+// 上传生成分享链接，别人点开就能下载。
 import { SQL } from "bun";
 import service from "./service.ts";
 
-const { db } = service.load();
+const { db, store } = service.load();
 const sql = new SQL({ url: db.url, max: 1, idleTimeout: 10, prepare: false });
+const s3 = new Bun.S3Client({
+  endpoint: store.url,
+  bucket: store.bucket,
+  accessKeyId: store.accessKeyId,
+  secretAccessKey: store.secretAccessKey,
+});
 
-const MAX_FILE_SIZE = 20 * 1024 * 1024; // 单个文件上限 20MB
+const MAX_FILE_SIZE = 100 * 1024 * 1024; // 单个文件上限 100MB
 
 await sql`
-  CREATE TABLE IF NOT EXISTS files (
+  CREATE TABLE IF NOT EXISTS file_meta (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     mime TEXT NOT NULL DEFAULT 'application/octet-stream',
     size BIGINT NOT NULL,
-    data BYTEA NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )
 `;
@@ -39,100 +45,245 @@ function newId(): string {
   return id;
 }
 
+// 按扩展名给文件分个类，页面上显示不同颜色的标签
+function fileKind(name: string): { tag: string; cls: string } {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"].includes(ext)) return { tag: "IMG", cls: "img" };
+  if (["mp4", "mov", "mkv", "webm", "avi"].includes(ext)) return { tag: "VID", cls: "vid" };
+  if (["mp3", "wav", "flac", "ogg", "m4a"].includes(ext)) return { tag: "AUD", cls: "aud" };
+  if (["zip", "rar", "7z", "tar", "gz"].includes(ext)) return { tag: "ZIP", cls: "zip" };
+  if (["pdf"].includes(ext)) return { tag: "PDF", cls: "pdf" };
+  if (["doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md"].includes(ext)) return { tag: "DOC", cls: "doc" };
+  if (["exe", "msi", "dmg", "apk"].includes(ext)) return { tag: "APP", cls: "app" };
+  return { tag: "BIN", cls: "gen" };
+}
+
 type FileRow = { id: string; name: string; mime: string; size: number; created_at: string };
 
 async function listFiles(): Promise<FileRow[]> {
   return (await sql`
-    SELECT id, name, mime, size, created_at FROM files ORDER BY created_at DESC
+    SELECT id, name, mime, size, created_at FROM file_meta ORDER BY created_at DESC
   `) as FileRow[];
 }
 
 async function renderHome(): Promise<Response> {
   const files = await listFiles();
   const total = files.reduce((s, f) => s + Number(f.size), 0);
-  const rows = files
-    .map(
-      (f) => `<tr>
-        <td class="name">${esc(f.name)}</td>
-        <td>${fmtSize(Number(f.size))}</td>
-        <td>${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}</td>
-        <td class="ops">
-          <button onclick="copyLink('${f.id}')">复制链接</button>
-          <a href="/f/${f.id}"><button>下载</button></a>
+  // 每个方块约 100MB，最多 20 格，只做视觉参考
+  const blocks = Math.min(20, Math.round(total / (100 * 1024 * 1024)));
+  const asciiBar = "█".repeat(blocks) + "░".repeat(20 - blocks);
+  const cards = files
+    .map((f) => {
+      const k = fileKind(f.name);
+      return `<div class="card">
+        <div class="tag ${k.cls}">[${k.tag}]</div>
+        <div class="meta">
+          <div class="fname" title="${esc(f.name)}">${esc(f.name)}</div>
+          <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}</div>
+        </div>
+        <div class="actions">
+          <button class="btn primary" onclick="copyLink('${f.id}')">复制链接</button>
+          <a href="/f/${f.id}"><button class="btn">下载</button></a>
           <form method="post" action="/delete/${f.id}" style="display:inline" onsubmit="return confirm('删除这个文件？')">
-            <button class="danger" type="submit">删除</button>
+            <button class="btn danger" type="submit">删除</button>
           </form>
-        </td>
-      </tr>`
-    )
+        </div>
+      </div>`;
+    })
     .join("");
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>文件分享站</title>
+<title>文件分享站 // FILESHARE</title>
 <style>
-  * { box-sizing: border-box; }
-  body { font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #f6f7f9; color: #1f2328; }
-  .wrap { max-width: 880px; margin: 0 auto; padding: 24px 16px 48px; }
-  h1 { font-size: 24px; margin: 8px 0 4px; }
-  .sub { color: #656d76; font-size: 14px; margin-bottom: 20px; }
-  #drop { border: 2px dashed #b6bfc9; border-radius: 12px; background: #fff; padding: 36px 16px; text-align: center; cursor: pointer; transition: border-color .15s, background .15s; }
-  #drop.over { border-color: #2563eb; background: #eff6ff; }
-  #drop p { margin: 6px 0; color: #656d76; }
-  #msg { margin: 12px 0; font-size: 14px; min-height: 20px; }
-  table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
-  th, td { padding: 10px 12px; text-align: left; font-size: 14px; border-bottom: 1px solid #eaeef2; vertical-align: middle; }
-  th { background: #fafbfc; color: #656d76; font-weight: 600; }
-  td.name { word-break: break-all; }
-  .ops { white-space: nowrap; }
-  button { border: 1px solid #d0d7de; background: #f6f8fa; border-radius: 6px; padding: 4px 10px; font-size: 13px; cursor: pointer; }
-  button:hover { background: #eaeef2; }
-  button.danger { color: #cf222e; }
-  .empty { text-align: center; color: #656d76; padding: 28px 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #05080d;
+    --panel: #0a0f16;
+    --panel2: #0d141f;
+    --line: #1c2b3a;
+    --green: #00ff9d;
+    --cyan: #00d4ff;
+    --dim: #5f7a8c;
+    --text: #c9e7d4;
+    --red: #ff3860;
+  }
+  body {
+    font-family: ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
+    background:
+      linear-gradient(rgba(0,255,157,.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,255,157,.035) 1px, transparent 1px),
+      radial-gradient(900px 500px at 50% -10%, rgba(0,212,255,.10), transparent 60%),
+      var(--bg);
+    background-size: 36px 36px, 36px 36px, 100% 100%, 100% 100%;
+    color: var(--text);
+    min-height: 100vh;
+  }
+  body::after {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 50;
+    background: repeating-linear-gradient(0deg, rgba(0,0,0,.14) 0 1px, transparent 1px 3px);
+    mix-blend-mode: overlay;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 32px 16px 56px; position: relative; z-index: 1; }
+  .term { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; box-shadow: 0 0 0 1px rgba(0,255,157,.06), 0 18px 50px rgba(0,0,0,.55); }
+  .term-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: var(--panel2); border-bottom: 1px solid var(--line); }
+  .dot { width: 11px; height: 11px; border-radius: 50%; }
+  .dot.r { background: #ff5f57; } .dot.y { background: #febc2e; } .dot.g { background: #28c840; }
+  .term-title { margin-left: 8px; font-size: 12.5px; color: var(--dim); letter-spacing: .5px; }
+  .term-body { padding: 22px 22px 8px; }
+  .prompt { font-size: 13px; color: var(--dim); margin-bottom: 6px; }
+  .prompt .user { color: var(--green); }
+  .prompt .path { color: var(--cyan); }
+  h1 { font-size: 30px; color: var(--green); text-shadow: 0 0 18px rgba(0,255,157,.45); letter-spacing: 1px; margin-bottom: 6px; }
+  h1 .en { color: var(--cyan); font-size: 15px; letter-spacing: 3px; margin-left: 10px; text-shadow: 0 0 12px rgba(0,212,255,.5); }
+  .tagline { color: var(--dim); font-size: 13.5px; margin-bottom: 18px; }
+  .cursor { display: inline-block; width: 9px; height: 17px; background: var(--green); vertical-align: -3px; margin-left: 6px; animation: blink 1s steps(1) infinite; box-shadow: 0 0 8px rgba(0,255,157,.7); }
+  @keyframes blink { 50% { opacity: 0; } }
+  .usage { border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; background: rgba(0,255,157,.03); font-size: 13px; }
+  .usage-top { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; color: var(--dim); margin-bottom: 8px; }
+  .usage-top b { color: var(--green); }
+  .ascii { color: var(--green); letter-spacing: 1px; font-size: 13px; text-shadow: 0 0 8px rgba(0,255,157,.5); white-space: nowrap; overflow: hidden; }
+  #drop { border: 1.5px dashed rgba(0,255,157,.45); border-radius: 10px; background: rgba(0,255,157,.03); padding: 38px 20px 32px; text-align: center; cursor: pointer; transition: all .15s; margin-bottom: 18px; }
+  #drop:hover, #drop.over { border-color: var(--green); background: rgba(0,255,157,.08); box-shadow: 0 0 24px rgba(0,255,157,.18) inset, 0 0 18px rgba(0,255,157,.12); }
+  #drop .icon { width: 58px; height: 58px; margin: 0 auto 12px; border: 1px solid rgba(0,255,157,.4); border-radius: 12px; display: flex; align-items: center; justify-content: center; background: rgba(0,255,157,.06); }
+  #drop .icon svg { width: 30px; height: 30px; }
+  #drop .big { font-size: 17px; font-weight: 700; color: var(--green); margin-bottom: 6px; text-shadow: 0 0 10px rgba(0,255,157,.35); }
+  #drop .small { color: var(--dim); font-size: 12.5px; }
+  #progress { display: none; border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; background: rgba(0,212,255,.04); font-size: 13px; }
+  #progress .pname { color: var(--cyan); margin-bottom: 8px; word-break: break-all; }
+  #pfill-wrap { height: 10px; background: #0d1a24; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+  #pfill { height: 100%; width: 0%; background: repeating-linear-gradient(45deg, var(--green) 0 10px, #00cc7d 10px 20px); transition: width .2s; }
+  .list-title { font-size: 13px; color: var(--cyan); letter-spacing: 1px; margin: 4px 2px 12px; }
+  .list-title::before { content: "> "; color: var(--green); }
+  .card { display: flex; align-items: center; gap: 14px; background: var(--panel2); border: 1px solid var(--line); border-left: 3px solid var(--green); border-radius: 8px; padding: 13px 16px; margin-bottom: 10px; transition: border-color .15s, box-shadow .15s; }
+  .card:hover { border-color: rgba(0,255,157,.5); box-shadow: 0 0 16px rgba(0,255,157,.10); }
+  .tag { flex-shrink: 0; font-size: 12px; font-weight: 700; letter-spacing: 1px; padding: 7px 9px; border: 1px solid; border-radius: 6px; }
+  .tag.img { color: #ffb86b; border-color: rgba(255,184,107,.5); background: rgba(255,184,107,.07); }
+  .tag.vid { color: #ff7edb; border-color: rgba(255,126,219,.5); background: rgba(255,126,219,.07); }
+  .tag.aud { color: #7dd3fc; border-color: rgba(125,211,252,.5); background: rgba(125,211,252,.07); }
+  .tag.zip { color: #cbd5e1; border-color: rgba(203,213,225,.4); background: rgba(203,213,225,.06); }
+  .tag.pdf { color: #ff6b81; border-color: rgba(255,107,129,.5); background: rgba(255,107,129,.07); }
+  .tag.doc { color: #6ea8ff; border-color: rgba(110,168,255,.5); background: rgba(110,168,255,.07); }
+  .tag.app { color: #4ade80; border-color: rgba(74,222,128,.5); background: rgba(74,222,128,.07); }
+  .tag.gen { color: #94a3b8; border-color: rgba(148,163,184,.4); background: rgba(148,163,184,.06); }
+  .meta { flex: 1; min-width: 0; }
+  .fname { font-size: 14.5px; font-weight: 600; color: #e6f5ec; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fsub { font-size: 12px; color: var(--dim); margin-top: 3px; }
+  .actions { display: flex; gap: 8px; flex-shrink: 0; }
+  .btn { font-family: inherit; border: 1px solid var(--line); background: transparent; border-radius: 6px; padding: 6px 12px; font-size: 12.5px; cursor: pointer; color: var(--text); transition: all .15s; }
+  .btn:hover { border-color: var(--cyan); color: var(--cyan); box-shadow: 0 0 10px rgba(0,212,255,.25); }
+  .btn.primary { border-color: rgba(0,255,157,.6); color: var(--green); background: rgba(0,255,157,.08); }
+  .btn.primary:hover { background: rgba(0,255,157,.16); box-shadow: 0 0 12px rgba(0,255,157,.35); color: var(--green); }
+  .btn.danger { color: #ff7b93; }
+  .btn.danger:hover { border-color: var(--red); color: var(--red); box-shadow: 0 0 10px rgba(255,56,96,.3); }
+  .empty { text-align: center; color: var(--dim); padding: 34px 0 16px; font-size: 13.5px; }
+  .empty .big { color: var(--green); font-size: 15px; margin-bottom: 6px; }
+  footer { text-align: center; color: #3f5a6b; font-size: 12px; margin-top: 20px; line-height: 1.9; padding-bottom: 14px; }
+  #toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(20px); background: #04140b; color: var(--green); border: 1px solid rgba(0,255,157,.55); padding: 10px 18px; border-radius: 6px; font-size: 13.5px; opacity: 0; pointer-events: none; transition: all .25s; max-width: 90vw; text-align: center; box-shadow: 0 0 20px rgba(0,255,157,.25); z-index: 60; }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  @media (max-width: 640px) {
+    .card { flex-wrap: wrap; }
+    .actions { width: 100%; }
+    .actions .btn { flex: 1; }
+    h1 { font-size: 24px; }
+    .term-body { padding: 18px 14px 6px; }
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>文件分享站</h1>
-  <div class="sub">上传文件生成分享链接，别人点开就能下载。已用 ${fmtSize(total)} / 共 2GB · 单个文件上限 20MB</div>
-  <div id="drop">
-    <p style="font-size:16px;color:#1f2328">把文件拖到这里，或点击选择文件</p>
-    <p>支持任意类型，上传后自动生成分享链接</p>
-    <input id="file" type="file" style="display:none">
+  <div class="term">
+    <div class="term-bar">
+      <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+      <span class="term-title">guest@fileshare: ~/share — bash</span>
+    </div>
+    <div class="term-body">
+      <div class="prompt"><span class="user">guest@fileshare</span>:<span class="path">~/share</span>$ ./fileshare --serve</div>
+      <h1>文件分享站<span class="en">FILESHARE</span><span class="cursor"></span></h1>
+      <div class="tagline">// 上传文件生成分享链接，别人点开就能下载</div>
+
+      <div class="usage">
+        <div class="usage-top"><span>[STORAGE] 桶存储</span><span>已用 <b>${fmtSize(total)}</b> · 共 ${files.length} 个文件</span></div>
+        <div class="ascii">[${asciiBar}]</div>
+      </div>
+
+      <div id="drop">
+        <div class="icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#00ff9d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>
+        </div>
+        <div class="big">[+] 把文件拖到这里，或点击选择文件</div>
+        <div class="small">支持任意类型 · 单个文件上限 100MB · 上传后自动生成分享链接</div>
+        <input id="file" type="file" style="display:none">
+      </div>
+
+      <div id="progress">
+        <div class="pname" id="pname"></div>
+        <div id="pfill-wrap"><div id="pfill"></div></div>
+      </div>
+
+      ${files.length === 0 ? `
+      <div class="empty">
+        <div class="big">[ EMPTY ]</div>
+        <div>还没有文件，先上传一个试试</div>
+      </div>` : `
+      <div class="list-title">ls ./files — 共 ${files.length} 个文件</div>
+      ${cards}`}
+
+      <footer>// 知道链接的人都能上传和下载，别把网址到处公开<br>// 免费档每月下载流量 10GB，超了当月暂停、下月恢复</footer>
+    </div>
   </div>
-  <div id="msg"></div>
-  ${files.length === 0 ? `<div class="empty">还没有文件，先上传一个试试</div>` : `
-  <table>
-    <thead><tr><th>文件名</th><th>大小</th><th>上传时间</th><th>操作</th></tr></thead>
-    <tbody>${rows}</tbody>
-  </table>`}
 </div>
+<div id="toast"></div>
 <script>
   const drop = document.getElementById('drop');
   const input = document.getElementById('file');
-  const msg = document.getElementById('msg');
+  const toast = document.getElementById('toast');
+  const progress = document.getElementById('progress');
+  const pname = document.getElementById('pname');
+  const pfill = document.getElementById('pfill');
+  let toastTimer;
+  function showToast(text) {
+    toast.textContent = text;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
+  }
   drop.addEventListener('click', () => input.click());
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('over'));
   drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); });
   input.addEventListener('change', () => { if (input.files[0]) upload(input.files[0]); });
-  async function upload(file) {
-    msg.textContent = '正在上传 ' + file.name + ' …';
+  function upload(file) {
+    if (file.size > 100 * 1024 * 1024) { showToast('[ERROR] 文件超过 100MB 上限，换个小一点的'); return; }
+    progress.style.display = 'block';
+    pname.textContent = '> uploading ' + file.name + ' …';
+    pfill.style.width = '0%';
     const fd = new FormData();
     fd.append('file', file);
-    try {
-      const r = await fetch('/upload', { method: 'POST', body: fd });
-      const j = await r.json();
-      if (!r.ok) { msg.textContent = '上传失败：' + (j.error || r.status); return; }
-      msg.textContent = '上传成功，刷新页面看列表';
-      setTimeout(() => location.reload(), 600);
-    } catch (e) { msg.textContent = '上传失败：' + e.message; }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/upload');
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) pfill.style.width = Math.round(e.loaded / e.total * 100) + '%';
+    };
+    xhr.onload = () => {
+      progress.style.display = 'none';
+      if (xhr.status === 200) {
+        showToast('[OK] 上传成功');
+        setTimeout(() => location.reload(), 500);
+      } else {
+        let msg = '[ERROR] 上传失败';
+        try { msg = '[ERROR] ' + (JSON.parse(xhr.responseText).error || '上传失败'); } catch {}
+        showToast(msg);
+      }
+    };
+    xhr.onerror = () => { progress.style.display = 'none'; showToast('[ERROR] 上传失败，检查网络后重试'); };
+    xhr.send(fd);
   }
   function copyLink(id) {
     const url = location.origin + '/f/' + id;
-    navigator.clipboard.writeText(url).then(() => { msg.textContent = '链接已复制：' + url; });
+    navigator.clipboard.writeText(url).then(() => showToast('[OK] 链接已复制，发给别人就能下载'));
   }
 </script>
 </body>
@@ -147,26 +298,29 @@ async function handleUpload(req: Request): Promise<Response> {
     return Response.json({ error: "没有收到文件" }, { status: 400 });
   }
   if (file.size > MAX_FILE_SIZE) {
-    return Response.json({ error: "文件超过 20MB 上限" }, { status: 413 });
+    return Response.json({ error: "文件超过 100MB 上限" }, { status: 413 });
   }
   const id = newId();
   const buf = Buffer.from(await file.arrayBuffer());
+  await s3.write(id, buf, { type: file.type || "application/octet-stream" });
   await sql`
-    INSERT INTO files (id, name, mime, size, data)
-    VALUES (${id}, ${file.name}, ${file.type || "application/octet-stream"}, ${file.size}, ${buf})
+    INSERT INTO file_meta (id, name, mime, size)
+    VALUES (${id}, ${file.name}, ${file.type || "application/octet-stream"}, ${file.size})
   `;
   return Response.json({ id, url: "/f/" + id });
 }
 
 async function handleDownload(id: string): Promise<Response> {
-  const rows = (await sql`SELECT name, mime, data FROM files WHERE id = ${id}`) as {
+  const rows = (await sql`SELECT name, mime FROM file_meta WHERE id = ${id}`) as {
     name: string;
     mime: string;
-    data: Uint8Array;
   }[];
   if (rows.length === 0) return new Response("文件不存在", { status: 404 });
   const f = rows[0]!;
-  return new Response(f.data, {
+  const obj = s3.file(id);
+  if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
+  const buf = await obj.arrayBuffer();
+  return new Response(buf, {
     headers: {
       "content-type": f.mime,
       "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`,
@@ -184,7 +338,9 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/upload") return handleUpload(req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return handleDownload(url.pathname.slice(3));
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
-        await sql`DELETE FROM files WHERE id = ${url.pathname.slice(8)}`;
+        const id = url.pathname.slice(8);
+        await sql`DELETE FROM file_meta WHERE id = ${id}`;
+        await s3.delete(id);
         return Response.redirect(new URL("/", req.url), 303);
       }
       return new Response("Not Found", { status: 404 });
