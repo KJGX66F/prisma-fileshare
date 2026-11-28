@@ -13,7 +13,7 @@ const s3 = new Bun.S3Client({
   secretAccessKey: store.secretAccessKey,
 });
 
-const MAX_FILE_SIZE = 100 * 1024 * 1024; // 单个文件上限 100MB
+const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 单个文件上限 1GB（流式传输，不占内存）
 
 await sql`
   CREATE TABLE IF NOT EXISTS file_meta (
@@ -69,8 +69,8 @@ async function listFiles(): Promise<FileRow[]> {
 async function renderHome(): Promise<Response> {
   const files = await listFiles();
   const total = files.reduce((s, f) => s + Number(f.size), 0);
-  // 每个方块约 100MB，最多 20 格，只做视觉参考
-  const blocks = Math.min(20, Math.round(total / (100 * 1024 * 1024)));
+  // 每个方块约 500MB，最多 20 格（约 10GB），只做视觉参考
+  const blocks = Math.min(20, Math.round(total / (500 * 1024 * 1024)));
   const asciiBar = "█".repeat(blocks) + "░".repeat(20 - blocks);
   const cards = files
     .map((f) => {
@@ -214,7 +214,7 @@ async function renderHome(): Promise<Response> {
           <svg viewBox="0 0 24 24" fill="none" stroke="#00ff9d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>
         </div>
         <div class="big">[+] 把文件拖到这里，或点击选择文件</div>
-        <div class="small">支持任意类型 · 单个文件上限 100MB（建议 50MB 以内，传得更快更稳）· 上传后自动生成分享链接</div>
+        <div class="small">支持任意类型 · 单个文件上限 1GB（建议 100MB 以内，传得更快更稳）· 上传后自动生成分享链接</div>
         <input id="file" type="file" style="display:none">
       </div>
 
@@ -256,15 +256,15 @@ async function renderHome(): Promise<Response> {
   drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); });
   input.addEventListener('change', () => { if (input.files[0]) upload(input.files[0]); });
   function upload(file) {
-    if (file.size > 100 * 1024 * 1024) { showToast('[ERROR] 文件超过 100MB 上限，换个小一点的'); return; }
-    if (file.size > 50 * 1024 * 1024) showToast('[WARN] 文件较大，上传可能较慢，请耐心等待');
+    if (file.size > 1024 * 1024 * 1024) { showToast('[ERROR] 文件超过 1GB 上限，换个小一点的'); return; }
+    if (file.size > 100 * 1024 * 1024) showToast('[WARN] 文件较大，上传可能较慢，请耐心等待');
     progress.style.display = 'block';
     pname.textContent = '> uploading ' + file.name + ' …';
     pfill.style.width = '0%';
-    const fd = new FormData();
-    fd.append('file', file);
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/upload');
+    xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
+    xhr.setRequestHeader('x-file-type', file.type || 'application/octet-stream');
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) pfill.style.width = Math.round(e.loaded / e.total * 100) + '%';
     };
@@ -280,7 +280,7 @@ async function renderHome(): Promise<Response> {
       }
     };
     xhr.onerror = () => { progress.style.display = 'none'; showToast('[ERROR] 上传失败，检查网络后重试'); };
-    xhr.send(fd);
+    xhr.send(file);
   }
   function copyLink(id) {
     const url = location.origin + '/f/' + id;
@@ -293,37 +293,72 @@ async function renderHome(): Promise<Response> {
 }
 
 async function handleUpload(req: Request): Promise<Response> {
-  const form = await req.formData();
-  const file = form.get("file");
-  if (!(file instanceof File)) {
+  // 前端把文件本身作为请求体发过来，文件名/类型放在请求头里。
+  // 服务端把收到的内容流式转发到桶存储（预签名直传），不把整个文件读进内存，
+  // 大文件也不会撑爆实例；转发时顺便数一下字节数，超上限就中断。
+  const rawName = req.headers.get("x-file-name");
+  if (!rawName || !req.body) {
     return Response.json({ error: "没有收到文件" }, { status: 400 });
   }
-  if (file.size > MAX_FILE_SIZE) {
-    return Response.json({ error: "文件超过 100MB 上限" }, { status: 413 });
+  const name = decodeURIComponent(rawName);
+  const mime = req.headers.get("x-file-type") || "application/octet-stream";
+  const declared = Number(req.headers.get("content-length") || 0);
+  if (declared > MAX_FILE_SIZE) {
+    return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
   }
   const id = newId();
-  const buf = Buffer.from(await file.arrayBuffer());
-  await s3.write(id, buf, { type: file.type || "application/octet-stream" });
+  let size = 0;
+  let tooLarge = false;
+  const counter = new TransformStream({
+    transform(chunk, controller) {
+      size += chunk.byteLength;
+      if (size > MAX_FILE_SIZE) {
+        tooLarge = true;
+        throw new Error("too-large");
+      }
+      controller.enqueue(chunk);
+    },
+  });
+  try {
+    const putUrl = s3.presign(id, { method: "PUT", expiresIn: 3600 });
+    const res = await fetch(putUrl, {
+      method: "PUT",
+      body: req.body.pipeThrough(counter),
+      // @ts-ignore 流式请求体需要 duplex
+      duplex: "half",
+    });
+    if (!res.ok) throw new Error("bucket PUT failed: " + res.status);
+  } catch (e) {
+    try { await s3.delete(id); } catch {}
+    if (tooLarge) return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
+    throw e;
+  }
+  // 存完确认一次真的在桶里，避免悄悄丢文件
+  if (!(await s3.file(id).exists())) {
+    return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
+  }
   await sql`
     INSERT INTO file_meta (id, name, mime, size)
-    VALUES (${id}, ${file.name}, ${file.type || "application/octet-stream"}, ${file.size})
+    VALUES (${id}, ${name}, ${mime}, ${size})
   `;
   return Response.json({ id, url: "/f/" + id });
 }
 
 async function handleDownload(id: string): Promise<Response> {
-  const rows = (await sql`SELECT name, mime FROM file_meta WHERE id = ${id}`) as {
+  const rows = (await sql`SELECT name, mime, size FROM file_meta WHERE id = ${id}`) as {
     name: string;
     mime: string;
+    size: number;
   }[];
   if (rows.length === 0) return new Response("文件不存在", { status: 404 });
   const f = rows[0]!;
   const obj = s3.file(id);
   if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
-  const buf = await obj.arrayBuffer();
-  return new Response(buf, {
+  // 流式下载：边从桶里读边发给浏览器，大文件不占内存
+  return new Response(obj.stream(), {
     headers: {
       "content-type": f.mime,
+      "content-length": String(f.size),
       "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`,
     },
   });
@@ -335,6 +370,8 @@ Bun.serve({
   // 免费档闲置后数据库会休眠，首次查询可能要等十几秒唤醒，
   // 默认 10 秒超时会把请求掐掉（线上 502 的原因），放宽到 120 秒。
   idleTimeout: 120,
+  // Bun 默认只接受 128MB 以内的请求体，放宽到 1GB 上限
+  maxRequestBodySize: MAX_FILE_SIZE + 1024 * 1024,
   async fetch(req) {
     const url = new URL(req.url);
     try {
