@@ -214,7 +214,7 @@ async function renderHome(): Promise<Response> {
           <svg viewBox="0 0 24 24" fill="none" stroke="#00ff9d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>
         </div>
         <div class="big">[+] 把文件拖到这里，或点击选择文件</div>
-        <div class="small">支持任意类型 · 单个文件上限 100MB · 上传后自动生成分享链接</div>
+        <div class="small">支持任意类型 · 单个文件上限 100MB（建议 50MB 以内，传得更快更稳）· 上传后自动生成分享链接</div>
         <input id="file" type="file" style="display:none">
       </div>
 
@@ -257,6 +257,7 @@ async function renderHome(): Promise<Response> {
   input.addEventListener('change', () => { if (input.files[0]) upload(input.files[0]); });
   function upload(file) {
     if (file.size > 100 * 1024 * 1024) { showToast('[ERROR] 文件超过 100MB 上限，换个小一点的'); return; }
+    if (file.size > 50 * 1024 * 1024) showToast('[WARN] 文件较大，上传可能较慢，请耐心等待');
     progress.style.display = 'block';
     pname.textContent = '> uploading ' + file.name + ' …';
     pfill.style.width = '0%';
@@ -331,6 +332,9 @@ async function handleDownload(id: string): Promise<Response> {
 Bun.serve({
   port: service.port(),
   hostname: "0.0.0.0",
+  // 免费档闲置后数据库会休眠，首次查询可能要等十几秒唤醒，
+  // 默认 10 秒超时会把请求掐掉（线上 502 的原因），放宽到 120 秒。
+  idleTimeout: 120,
   async fetch(req) {
     const url = new URL(req.url);
     try {
