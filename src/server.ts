@@ -278,11 +278,41 @@ async function renderHome(): Promise<Response> {
   drop.addEventListener('dragleave', () => drop.classList.remove('over'));
   drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); });
   input.addEventListener('change', () => { if (input.files[0]) upload(input.files[0]); });
-  function upload(file) {
+  async function upload(file) {
     if (file.size > 1024 * 1024 * 1024) { showToast('[ERROR] 文件超过 1GB 上限，换个小一点的'); return; }
     if (file.size > 100 * 1024 * 1024) showToast('[WARN] 文件较大，上传可能较慢，请耐心等待');
     progress.style.display = 'block';
     pname.textContent = '> uploading ' + file.name + ' …';
+    pfill.style.width = '0%';
+    try {
+      // 直传桶：先向服务器要临时通行证，再把文件直接传进桶，绕开平台 60 秒限制
+      const r = await fetch('/upload-url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: file.name, type: file.type, size: file.size }) });
+      if (!r.ok) throw new Error('url');
+      const { id, url } = await r.json();
+      await putDirect(url, file);
+      const c = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, name: file.name, type: file.type, size: file.size }) });
+      if (!c.ok) throw new Error('complete');
+      progress.style.display = 'none';
+      showToast('[OK] 上传成功');
+      setTimeout(() => location.reload(), 500);
+    } catch (e) {
+      // 直传不行（比如桶不允许浏览器直传）就走服务器转发
+      uploadViaServer(file);
+    }
+  }
+  function putDirect(url, file) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', url);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) pfill.style.width = Math.round(e.loaded / e.total * 100) + '%';
+      };
+      xhr.onload = () => { if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new Error('put')); };
+      xhr.onerror = () => reject(new Error('put'));
+      xhr.send(file);
+    });
+  }
+  function uploadViaServer(file) {
     pfill.style.width = '0%';
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/upload');
@@ -395,6 +425,32 @@ async function handleUpload(req: Request): Promise<Response> {
   return Response.json({ id, url: "/f/" + id });
 }
 
+// 直传桶：浏览器先向服务器要一张临时通行证（预签名链接），然后把文件直接传进桶，
+// 不经过服务器转发，绕开平台「60 秒内必须开始返回」的限制，大文件也能慢慢传完。
+async function handleUploadUrl(req: Request): Promise<Response> {
+  const body = (await req.json()) as { name?: string; type?: string; size?: number };
+  const name = (body.name ?? "").trim();
+  const size = Number(body.size ?? 0);
+  if (!name || !(size > 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  if (size > MAX_FILE_SIZE) return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(MAX_FILE_SIZE)}` }, { status: 413 });
+  const id = newId();
+  const url = s3.presign(id, { method: "PUT", expiresIn: 3600 });
+  return Response.json({ id, url });
+}
+
+// 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
+async function handleComplete(req: Request): Promise<Response> {
+  const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number };
+  const id = (body.id ?? "").trim();
+  const name = (body.name ?? "").trim();
+  if (!id || !name) return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  const obj = s3.file(id);
+  if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
+  const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
+  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size})`;
+  return Response.json({ id, url: `/f/${id}` });
+}
+
 async function handleDownload(id: string, req: Request, inline: boolean): Promise<Response> {
   const rows = (await sql`SELECT name, mime, size FROM file_meta WHERE id = ${id}`) as {
     name: string;
@@ -457,6 +513,8 @@ Bun.serve({
     try {
       if (req.method === "GET" && url.pathname === "/") return await renderHome();
       if (req.method === "POST" && url.pathname === "/upload") return await handleUpload(req);
+      if (req.method === "POST" && url.pathname === "/upload-url") return await handleUploadUrl(req);
+      if (req.method === "POST" && url.pathname === "/complete") return await handleComplete(req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
       if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, true);
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
