@@ -24,6 +24,16 @@ await sql`
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )
 `;
+// 分享密码：存哈希，不存明文；没设密码的文件这一列是空的
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS password TEXT`;
+
+function hashPassword(pw: string): string {
+  return new Bun.CryptoHasher("sha256").update(pw).digest("hex");
+}
+// 解锁后发给浏览器的通行证：由文件 id + 密码哈希算出，改不了、猜不到
+function unlockToken(id: string, pwHash: string): string {
+  return new Bun.CryptoHasher("sha256").update(`${id}:${pwHash}`).digest("hex");
+}
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -58,11 +68,11 @@ function fileKind(name: string): { tag: string; cls: string } {
   return { tag: "BIN", cls: "gen" };
 }
 
-type FileRow = { id: string; name: string; mime: string; size: number; created_at: string };
+type FileRow = { id: string; name: string; mime: string; size: number; created_at: string; password: string | null };
 
 async function listFiles(): Promise<FileRow[]> {
   return (await sql`
-    SELECT id, name, mime, size, created_at FROM file_meta ORDER BY created_at DESC
+    SELECT id, name, mime, size, created_at, password FROM file_meta ORDER BY created_at DESC
   `) as FileRow[];
 }
 
@@ -77,16 +87,16 @@ async function renderHome(): Promise<Response> {
       const k = fileKind(f.name);
       // 图片/视频/音频/PDF/文本可以在页面里直接预览
       const canPreview = ["IMG", "VID", "AUD", "PDF"].includes(k.tag) || f.mime.startsWith("text/");
-      return `<div class="card" data-id="${f.id}">
+      return `<div class="card" data-id="${f.id}" data-locked="${f.password ? "1" : "0"}">
         <div class="tag ${k.cls}">[${k.tag}]</div>
         <div class="meta">
           <div class="fname" title="${esc(f.name)}">${esc(f.name)}</div>
-          <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}</div>
+          <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}${f.password ? " · 🔒 密码保护" : ""}</div>
         </div>
         <div class="actions">
           ${canPreview ? `<button class="btn" onclick="preview('${f.id}','${k.tag}')">预览</button>` : ""}
           <button class="btn primary" onclick="copyLink('${f.id}')">复制链接</button>
-          <a href="/f/${f.id}"><button class="btn">下载</button></a>
+          <a href="/f/${f.id}?dl=1"><button class="btn">下载</button></a>
           <form method="post" action="/delete/${f.id}" style="display:inline" onsubmit="return confirm('删除这个文件？')">
             <button class="btn danger" type="submit">删除</button>
           </form>
@@ -196,6 +206,15 @@ async function renderHome(): Promise<Response> {
   .pv-body audio { width: 92%; margin: 28px 0; }
   .pv-body iframe { width: 100%; height: 76vh; border: 0; background: #fff; }
   .pv-body pre { width: 100%; max-height: 76vh; overflow: auto; padding: 16px 18px; font-size: 12.5px; line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word; text-align: left; }
+  .pwrow { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; color: var(--muted); }
+  .pwrow input { flex: 1; background: #04070b; border: 1px solid var(--line); border-radius: 6px; color: var(--text); padding: 7px 10px; font: inherit; outline: none; min-width: 0; }
+  .pwrow input:focus { border-color: var(--green); }
+  .pv-lock { padding: 28px 20px; text-align: center; width: 100%; }
+  .pv-lock .big { color: var(--green); font-size: 16px; margin-bottom: 6px; }
+  .pv-lock .small { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+  .pv-lock input { background: #04070b; border: 1px solid var(--line); border-radius: 6px; color: var(--text); padding: 9px 12px; font: inherit; outline: none; width: min(280px, 80%); text-align: center; }
+  .pv-lock input:focus { border-color: var(--green); }
+  .pv-lock .err { color: var(--red); font-size: 12px; min-height: 18px; margin-top: 10px; }
   @media (max-width: 640px) {
     .card { flex-wrap: wrap; }
     .actions { width: 100%; }
@@ -229,6 +248,11 @@ async function renderHome(): Promise<Response> {
         <div class="big">[+] 把文件拖到这里，或点击选择文件</div>
         <div class="small">支持任意类型 · 单个文件上限 1GB（建议 100MB 以内，传得更快更稳）· 上传后自动生成分享链接</div>
         <input id="file" type="file" style="display:none">
+      </div>
+
+      <div class="pwrow">
+        <span>[LOCK] 分享密码（可选）</span>
+        <input id="pw" type="text" placeholder="留空 = 无密码，点开链接就能下载；填了密码，别人打开链接要先输密码">
       </div>
 
       <div id="progress">
@@ -290,7 +314,8 @@ async function renderHome(): Promise<Response> {
       if (!r.ok) throw new Error('url');
       const { id, url } = await r.json();
       await putDirect(url, file);
-      const c = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, name: file.name, type: file.type, size: file.size }) });
+      const pw = document.getElementById('pw').value.trim();
+      const c = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, name: file.name, type: file.type, size: file.size, password: pw }) });
       if (!c.ok) throw new Error('complete');
       progress.style.display = 'none';
       showToast('[OK] 上传成功');
@@ -318,6 +343,8 @@ async function renderHome(): Promise<Response> {
     xhr.open('POST', '/upload');
     xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
     xhr.setRequestHeader('x-file-type', file.type || 'application/octet-stream');
+    const pw = document.getElementById('pw').value.trim();
+    if (pw) xhr.setRequestHeader('x-file-password', encodeURIComponent(pw));
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) pfill.style.width = Math.round(e.loaded / e.total * 100) + '%';
     };
@@ -342,6 +369,24 @@ async function renderHome(): Promise<Response> {
   function preview(id, tag) {
     const card = document.querySelector('[data-id="' + id + '"]');
     document.getElementById('pv-title').textContent = card ? card.querySelector('.fname').textContent : 'preview';
+    document.getElementById('preview').style.display = 'flex';
+    // 有密码的文件：先输密码，解锁后才能预览
+    if (card && card.dataset.locked === '1') {
+      const body = document.getElementById('pv-body');
+      body.innerHTML = '<div class="pv-lock"><div class="big">[LOCKED] 这个文件有密码</div><div class="small">输入分享密码后按回车</div><input id="pv-pw" type="password" placeholder="分享密码"><div class="err" id="pv-err"></div></div>';
+      const input = document.getElementById('pv-pw');
+      input.focus();
+      input.addEventListener('keydown', async (e) => {
+        if (e.key !== 'Enter') return;
+        const r = await fetch('/unlock/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: input.value }) });
+        if (r.ok) loadPreview(id, tag);
+        else document.getElementById('pv-err').textContent = '[ERROR] 密码不对，再试一次';
+      });
+      return;
+    }
+    loadPreview(id, tag);
+  }
+  function loadPreview(id, tag) {
     const body = document.getElementById('pv-body');
     const url = '/view/' + id;
     if (tag === 'IMG') body.innerHTML = '<img src="' + url + '">';
@@ -357,7 +402,6 @@ async function renderHome(): Promise<Response> {
         body.appendChild(pre);
       }).catch(() => { body.innerHTML = '<pre>[ERROR] 预览加载失败</pre>'; });
     }
-    document.getElementById('preview').style.display = 'flex';
   }
   function closePreview() {
     document.getElementById('preview').style.display = 'none';
@@ -381,6 +425,9 @@ async function handleUpload(req: Request): Promise<Response> {
   }
   const name = decodeURIComponent(rawName);
   const mime = req.headers.get("x-file-type") || "application/octet-stream";
+  // 分享密码（可选）：前端放在请求头里，存哈希不存明文
+  const rawPw = req.headers.get("x-file-password");
+  const pwHash = rawPw ? hashPassword(decodeURIComponent(rawPw)) : null;
   const declared = Number(req.headers.get("content-length") || 0);
   if (declared > MAX_FILE_SIZE) {
     return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
@@ -419,8 +466,8 @@ async function handleUpload(req: Request): Promise<Response> {
     return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
   }
   await sql`
-    INSERT INTO file_meta (id, name, mime, size)
-    VALUES (${id}, ${name}, ${mime}, ${size})
+    INSERT INTO file_meta (id, name, mime, size, password)
+    VALUES (${id}, ${name}, ${mime}, ${size}, ${pwHash})
   `;
   return Response.json({ id, url: "/f/" + id });
 }
@@ -440,27 +487,159 @@ async function handleUploadUrl(req: Request): Promise<Response> {
 
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
 async function handleComplete(req: Request): Promise<Response> {
-  const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number };
+  const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number; password?: string };
   const id = (body.id ?? "").trim();
   const name = (body.name ?? "").trim();
   if (!id || !name) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   const obj = s3.file(id);
   if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
   const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
-  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size})`;
+  // 分享密码（可选）：存哈希不存明文
+  const pwHash = body.password ? hashPassword(body.password) : null;
+  await sql`INSERT INTO file_meta (id, name, mime, size, password) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size}, ${pwHash})`;
   return Response.json({ id, url: `/f/${id}` });
 }
 
+// 有密码的文件，打开链接先看到这个输密码的页面
+function renderPasswordPage(id: string, name: string, wrong = false): Response {
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>需要密码 · 文件分享站</title>
+<style>
+  body { margin:0; min-height:100vh; background:#04070b; color:#c8f7e3; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; display:flex; align-items:center; justify-content:center; padding:18px; box-sizing:border-box; }
+  .win { width:min(460px,100%); background:#08131a; border:1px solid #123527; border-radius:10px; overflow:hidden; box-shadow:0 24px 60px rgba(0,0,0,.6); }
+  .bar { display:flex; align-items:center; gap:7px; padding:10px 14px; border-bottom:1px solid #123527; font-size:12px; color:#7fae9c; }
+  .dot { width:11px; height:11px; border-radius:50%; } .r{background:#ff5f57}.y{background:#febc2e}.g{background:#28c840}
+  .body { padding:26px 22px 30px; text-align:center; }
+  .big { color:#00ff9d; font-size:17px; margin-bottom:8px; }
+  .fname { color:#7fae9c; font-size:12.5px; word-break:break-all; margin-bottom:20px; }
+  input { width:100%; box-sizing:border-box; background:#04070b; border:1px solid #123527; border-radius:6px; color:#c8f7e3; padding:11px 12px; font:inherit; text-align:center; outline:none; }
+  input:focus { border-color:#00ff9d; }
+  button { margin-top:14px; width:100%; background:#00ff9d; color:#04140c; border:0; border-radius:6px; padding:11px; font:inherit; font-weight:700; cursor:pointer; }
+  .err { color:#ff6b6b; font-size:12px; margin-top:12px; min-height:16px; }
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span>guest@fileshare: ~/share — bash</span></div>
+  <div class="body">
+    <div class="big">[LOCKED] 这个文件有密码</div>
+    <div class="fname">${esc(name)}</div>
+    <form method="post" action="/unlock/${id}">
+      <input type="password" name="password" placeholder="输入分享密码" autofocus>
+      <button type="submit">解锁下载</button>
+    </form>
+    <div class="err">${wrong ? "[ERROR] 密码不对，再试一次" : ""}</div>
+  </div>
+</div>
+</body>
+</html>`;
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+// 输对密码后给浏览器发一张通行证（cookie），之后下载/预览就不再拦
+async function handleUnlock(id: string, req: Request): Promise<Response> {
+  const rows = (await sql`SELECT name, password FROM file_meta WHERE id = ${id}`) as { name: string; password: string | null }[];
+  if (rows.length === 0) return new Response("文件不存在", { status: 404 });
+  const f = rows[0]!;
+  const isJson = (req.headers.get("content-type") ?? "").includes("application/json");
+  let pw = "";
+  if (isJson) {
+    const body = (await req.json().catch(() => ({}))) as { password?: string };
+    pw = body.password ?? "";
+  } else {
+    const form = await req.formData().catch(() => null);
+    pw = String(form?.get("password") ?? "");
+  }
+  if (!f.password || hashPassword(pw) !== f.password) {
+    if (isJson) return Response.json({ error: "密码不对" }, { status: 401 });
+    return renderPasswordPage(id, f.name, true);
+  }
+  const cookie = `fs_unlock_${id}=${unlockToken(id, f.password)}; HttpOnly; Path=/; Max-Age=86400; SameSite=Lax`;
+  if (isJson) return Response.json({ ok: true }, { headers: { "set-cookie": cookie } });
+  return new Response(null, { status: 303, headers: { location: `/f/${id}`, "set-cookie": cookie } });
+}
+
+// 分享链接打开的页面：先预览，再决定要不要下载（带 ?dl=1 才是直接下载）
+function renderSharePage(id: string, f: { name: string; mime: string; size: number; created_at: string }): Response {
+  const k = fileKind(f.name);
+  const canPreview = ["IMG", "VID", "AUD", "PDF"].includes(k.tag) || f.mime.startsWith("text/");
+  const view = `/view/${id}`;
+  let previewHtml: string;
+  if (k.tag === "IMG") previewHtml = `<img src="${view}">`;
+  else if (k.tag === "VID") previewHtml = `<video src="${view}" controls></video>`;
+  else if (k.tag === "AUD") previewHtml = `<audio src="${view}" controls></audio>`;
+  else if (k.tag === "PDF") previewHtml = `<iframe src="${view}"></iframe>`;
+  else if (canPreview) previewHtml = `<pre id="txt">加载中…</pre><script>fetch('${view}').then(r=>r.text()).then(t=>{document.getElementById('txt').textContent=t.slice(0,100000)+(t.length>100000?'\\n…（太长，只显示前 100KB）':'')}).catch(()=>{document.getElementById('txt').textContent='[ERROR] 预览加载失败'})</script>`;
+  else previewHtml = `<div class="noprev"><div class="tag ${k.cls}">[${k.tag}]</div><div>这个文件不能在线预览，点下面按钮下载</div></div>`;
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(f.name)} · 文件分享站</title>
+<style>
+  body { margin:0; min-height:100vh; background:#04070b; color:#c8f7e3; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; display:flex; align-items:center; justify-content:center; padding:18px; box-sizing:border-box; }
+  .win { width:min(880px,100%); background:#08131a; border:1px solid #123527; border-radius:10px; overflow:hidden; box-shadow:0 24px 60px rgba(0,0,0,.6); }
+  .bar { display:flex; align-items:center; gap:7px; padding:10px 14px; border-bottom:1px solid #123527; font-size:12px; color:#7fae9c; }
+  .dot { width:11px; height:11px; border-radius:50%; } .r{background:#ff5f57}.y{background:#febc2e}.g{background:#28c840}
+  .body { padding:20px 22px 24px; }
+  .fname { color:#00ff9d; font-size:16px; word-break:break-all; margin-bottom:6px; }
+  .fsub { color:#7fae9c; font-size:12px; margin-bottom:16px; }
+  .prev { background:#04070b; border:1px solid #123527; border-radius:8px; overflow:hidden; display:flex; align-items:center; justify-content:center; min-height:160px; }
+  .prev img { max-width:100%; max-height:70vh; display:block; }
+  .prev video { width:100%; max-height:70vh; display:block; background:#000; }
+  .prev audio { width:92%; margin:24px 0; }
+  .prev iframe { width:100%; height:68vh; border:0; background:#fff; }
+  .prev pre { width:100%; max-height:68vh; overflow:auto; padding:14px 16px; font-size:12.5px; line-height:1.6; white-space:pre-wrap; word-break:break-word; text-align:left; box-sizing:border-box; }
+  .noprev { text-align:center; color:#7fae9c; font-size:13px; padding:30px 16px; }
+  .noprev .tag { display:inline-block; border:1px solid #123527; border-radius:6px; padding:6px 10px; color:#00ff9d; margin-bottom:12px; }
+  .dl { display:block; margin-top:16px; background:#00ff9d; color:#04140c; text-align:center; text-decoration:none; border-radius:6px; padding:12px; font-weight:700; }
+  .foot { text-align:center; color:#5b7d6f; font-size:11px; margin-top:14px; }
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span>guest@fileshare: ~/share — bash</span></div>
+  <div class="body">
+    <div class="fname">${esc(f.name)}</div>
+    <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}</div>
+    <div class="prev">${previewHtml}</div>
+    <a class="dl" href="/f/${id}?dl=1">[↓] 下载文件</a>
+    <div class="foot">// 由文件分享站提供 · 知道链接的人都能打开</div>
+  </div>
+</div>
+</body>
+</html>`;
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
 async function handleDownload(id: string, req: Request, inline: boolean): Promise<Response> {
-  const rows = (await sql`SELECT name, mime, size FROM file_meta WHERE id = ${id}`) as {
+  const rows = (await sql`SELECT name, mime, size, created_at, password FROM file_meta WHERE id = ${id}`) as {
     name: string;
     mime: string;
     size: number;
+    created_at: string;
+    password: string | null;
   }[];
   if (rows.length === 0) return new Response("文件不存在", { status: 404 });
   const f = rows[0]!;
+  // 有密码的文件：先看浏览器有没有解锁通行证，没有就先让输密码
+  if (f.password) {
+    const cookie = req.headers.get("cookie") ?? "";
+    const token = cookie.match(new RegExp(`fs_unlock_${id}=([a-f0-9]+)`))?.[1];
+    if (token !== unlockToken(id, f.password)) {
+      if (inline) return new Response("需要密码", { status: 401 });
+      return renderPasswordPage(id, f.name);
+    }
+  }
   const obj = s3.file(id);
   if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
+  // 分享链接（/f/ 不带 dl）打开的是预览页；带 ?dl=1 或 /view/ 才真正传文件
+  if (!inline && !new URL(req.url).searchParams.has("dl")) return renderSharePage(id, f);
   const total = Number(f.size);
   // /f/ 是下载（attachment），/view/ 是预览（inline，浏览器直接打开）
   const disposition = `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
@@ -515,6 +694,7 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/upload") return await handleUpload(req);
       if (req.method === "POST" && url.pathname === "/upload-url") return await handleUploadUrl(req);
       if (req.method === "POST" && url.pathname === "/complete") return await handleComplete(req);
+      if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
       if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, true);
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
