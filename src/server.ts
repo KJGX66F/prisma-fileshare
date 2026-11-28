@@ -24,7 +24,7 @@ await sql`
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )
 `;
-// 分享密码：存哈希，不存明文；没设密码的文件这一列是空的
+// 分享密码：每个文件单独设，在文件卡片上改；存明文方便点小眼睛查看（旧版存的哈希也认）
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS password TEXT`;
 
 function hashPassword(pw: string): string {
@@ -107,16 +107,22 @@ async function renderHome(url?: URL): Promise<Response> {
       const k = fileKind(f.name);
       // 图片/视频/音频/PDF/文本可以在页面里直接预览
       const canPreview = ["IMG", "VID", "AUD", "PDF"].includes(k.tag) || f.mime.startsWith("text/");
+      // 旧版密码存的是哈希（64 位十六进制），看不到原文；新版存明文，点小眼睛能看
+      const legacyPw = f.password && /^[a-f0-9]{64}$/.test(f.password);
+      const pwDisplay = legacyPw ? "（旧版加密存储，看不到原文，改一次就能看了）" : (f.password ?? "");
       return `<div class="card" data-id="${f.id}" data-locked="${f.password ? "1" : "0"}">
         <div class="tag ${k.cls}">[${k.tag}]</div>
         <div class="meta">
           <div class="fname" title="${esc(f.name)}">${esc(f.name)}</div>
-          <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}${f.password ? " · 🔒 密码保护" : ""}</div>
+          <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}${f.password ? " · 🔒 密码保护" : ""} <span class="pwshow" id="pw-${f.id}" style="display:none">密码：${esc(pwDisplay)}</span></div>
         </div>
         <div class="actions">
           ${canPreview ? `<button class="btn" onclick="preview('${f.id}','${k.tag}')">预览</button>` : ""}
           <button class="btn primary" onclick="copyLink('${f.id}')">复制链接</button>
           <a href="/f/${f.id}?dl=1"><button class="btn">下载</button></a>
+          ${f.password
+            ? `<button class="btn" onclick="togglePw('${f.id}')" title="查看密码">👁</button><button class="btn" onclick="setFilePassword('${f.id}', true)">改密码</button>`
+            : `<button class="btn" onclick="setFilePassword('${f.id}', false)">设密码</button>`}
           <form method="post" action="/delete/${f.id}" style="display:inline" onsubmit="return confirm('删除这个文件？')">
             <button class="btn danger" type="submit">删除</button>
           </form>
@@ -227,6 +233,7 @@ async function renderHome(url?: URL): Promise<Response> {
   .pv-body iframe { width: 100%; height: 76vh; border: 0; background: #fff; }
   .pv-body pre { width: 100%; max-height: 76vh; overflow: auto; padding: 16px 18px; font-size: 12.5px; line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word; text-align: left; }
   .pwrow { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; color: var(--muted); }
+  .pwshow { color: var(--green); }
   .pwrow input { flex: 1; background: #04070b; border: 1px solid var(--line); border-radius: 6px; color: var(--text); padding: 7px 10px; font: inherit; outline: none; min-width: 0; }
   .pwrow input:focus { border-color: var(--green); }
   .pv-lock { padding: 28px 20px; text-align: center; width: 100%; }
@@ -269,11 +276,6 @@ async function renderHome(url?: URL): Promise<Response> {
         <div class="big">[+] 把文件拖到这里，或点击选择文件</div>
         <div class="small">支持任意类型 · 单个文件上限 1GB（建议 100MB 以内，传得更快更稳）· 上传后自动生成分享链接</div>
         <input id="file" type="file" style="display:none">
-      </div>
-
-      <div class="pwrow">
-        <span>[LOCK] 分享密码（可选）</span>
-        <input id="pw" type="text" placeholder="留空 = 无密码，点开链接就能下载；填了密码，别人打开链接要先输密码">
       </div>
 
       <div class="pwrow">
@@ -345,8 +347,7 @@ async function renderHome(url?: URL): Promise<Response> {
       if (!r.ok) throw new Error('url');
       const { id, url } = await r.json();
       await putDirect(url, file);
-      const pw = document.getElementById('pw').value.trim();
-      const c = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, name: file.name, type: file.type, size: file.size, password: pw }) });
+      const c = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, name: file.name, type: file.type, size: file.size }) });
       if (!c.ok) throw new Error('complete');
       progress.style.display = 'none';
       showToast('[OK] 上传成功');
@@ -374,8 +375,6 @@ async function renderHome(url?: URL): Promise<Response> {
     xhr.open('POST', '/upload');
     xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
     xhr.setRequestHeader('x-file-type', file.type || 'application/octet-stream');
-    const pw = document.getElementById('pw').value.trim();
-    if (pw) xhr.setRequestHeader('x-file-password', encodeURIComponent(pw));
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) pfill.style.width = Math.round(e.loaded / e.total * 100) + '%';
     };
@@ -396,6 +395,17 @@ async function renderHome(url?: URL): Promise<Response> {
   function copyLink(id) {
     const url = location.origin + '/f/' + id;
     navigator.clipboard.writeText(url).then(() => showToast('[OK] 链接已复制，发给别人就能下载'));
+  }
+  function togglePw(id) {
+    const el = document.getElementById('pw-' + id);
+    el.style.display = el.style.display === 'none' ? 'inline' : 'none';
+  }
+  async function setFilePassword(id, has) {
+    const pw = prompt(has ? '输入新密码（留空 = 取消密码）：' : '给这个文件设置分享密码：');
+    if (pw === null) return;
+    const r = await fetch('/set-file-password/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: pw }) });
+    if (r.ok) { showToast('[OK] 密码已更新'); setTimeout(() => location.reload(), 500); }
+    else showToast('[ERROR] 设置失败');
   }
   function preview(id, tag) {
     const card = document.querySelector('[data-id="' + id + '"]');
@@ -456,9 +466,6 @@ async function handleUpload(req: Request): Promise<Response> {
   }
   const name = decodeURIComponent(rawName);
   const mime = req.headers.get("x-file-type") || "application/octet-stream";
-  // 分享密码（可选）：前端放在请求头里，存哈希不存明文
-  const rawPw = req.headers.get("x-file-password");
-  const pwHash = rawPw ? hashPassword(decodeURIComponent(rawPw)) : null;
   const declared = Number(req.headers.get("content-length") || 0);
   if (declared > MAX_FILE_SIZE) {
     return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
@@ -497,8 +504,8 @@ async function handleUpload(req: Request): Promise<Response> {
     return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
   }
   await sql`
-    INSERT INTO file_meta (id, name, mime, size, password)
-    VALUES (${id}, ${name}, ${mime}, ${size}, ${pwHash})
+    INSERT INTO file_meta (id, name, mime, size)
+    VALUES (${id}, ${name}, ${mime}, ${size})
   `;
   return Response.json({ id, url: "/f/" + id });
 }
@@ -518,16 +525,14 @@ async function handleUploadUrl(req: Request): Promise<Response> {
 
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
 async function handleComplete(req: Request): Promise<Response> {
-  const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number; password?: string };
+  const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number };
   const id = (body.id ?? "").trim();
   const name = (body.name ?? "").trim();
   if (!id || !name) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   const obj = s3.file(id);
   if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
   const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
-  // 分享密码（可选）：存哈希不存明文
-  const pwHash = body.password ? hashPassword(body.password) : null;
-  await sql`INSERT INTO file_meta (id, name, mime, size, password) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size}, ${pwHash})`;
+  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size})`;
   return Response.json({ id, url: `/f/${id}` });
 }
 
@@ -650,6 +655,16 @@ function renderPasswordPage(id: string, name: string, wrong = false): Response {
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
+// 给某个文件设/改/取消分享密码（在文件卡片上操作；存明文，方便点小眼睛查看，忘了也能找回来）
+async function handleSetFilePassword(id: string, req: Request): Promise<Response> {
+  if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+  const body = (await req.json().catch(() => ({}))) as { password?: string };
+  const pw = (body.password ?? "").trim();
+  const rows = (await sql`UPDATE file_meta SET password = ${pw || null} WHERE id = ${id} RETURNING id`) as { id: string }[];
+  if (rows.length === 0) return Response.json({ error: "文件不存在" }, { status: 404 });
+  return Response.json({ ok: true });
+}
+
 // 输对密码后给浏览器发一张通行证（cookie），之后下载/预览就不再拦
 async function handleUnlock(id: string, req: Request): Promise<Response> {
   const rows = (await sql`SELECT name, password FROM file_meta WHERE id = ${id}`) as { name: string; password: string | null }[];
@@ -664,7 +679,8 @@ async function handleUnlock(id: string, req: Request): Promise<Response> {
     const form = await req.formData().catch(() => null);
     pw = String(form?.get("password") ?? "");
   }
-  if (!f.password || hashPassword(pw) !== f.password) {
+  // 新密码存明文直接比；旧版存的是哈希，也认（老文件不用重传）
+  if (!f.password || (pw !== f.password && hashPassword(pw) !== f.password)) {
     if (isJson) return Response.json({ error: "密码不对" }, { status: 401 });
     return renderPasswordPage(id, f.name, true);
   }
@@ -809,6 +825,7 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/upload") return isAuthed(req) ? await handleUpload(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/upload-url") return isAuthed(req) ? await handleUploadUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/complete") return isAuthed(req) ? await handleComplete(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname.startsWith("/set-file-password/")) return await handleSetFilePassword(url.pathname.slice(19), req);
       if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
       if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, true);
