@@ -324,6 +324,8 @@ async function handleUpload(req: Request): Promise<Response> {
     const res = await fetch(putUrl, {
       method: "PUT",
       body: req.body.pipeThrough(counter),
+      // 带上文件大小：有些存储端点不接受分块传输，会直接断开连接
+      headers: declared > 0 ? { "content-length": String(declared) } : undefined,
       // @ts-ignore 流式请求体需要 duplex
       duplex: "half",
     });
@@ -375,9 +377,9 @@ Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
     try {
-      if (req.method === "GET" && url.pathname === "/") return renderHome();
-      if (req.method === "POST" && url.pathname === "/upload") return handleUpload(req);
-      if (req.method === "GET" && url.pathname.startsWith("/f/")) return handleDownload(url.pathname.slice(3));
+      if (req.method === "GET" && url.pathname === "/") return await renderHome();
+      if (req.method === "POST" && url.pathname === "/upload") return await handleUpload(req);
+      if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3));
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
         const id = url.pathname.slice(8);
         await sql`DELETE FROM file_meta WHERE id = ${id}`;
