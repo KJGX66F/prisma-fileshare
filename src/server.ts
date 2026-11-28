@@ -75,13 +75,16 @@ async function renderHome(): Promise<Response> {
   const cards = files
     .map((f) => {
       const k = fileKind(f.name);
-      return `<div class="card">
+      // 图片/视频/音频/PDF/文本可以在页面里直接预览
+      const canPreview = ["IMG", "VID", "AUD", "PDF"].includes(k.tag) || f.mime.startsWith("text/");
+      return `<div class="card" data-id="${f.id}">
         <div class="tag ${k.cls}">[${k.tag}]</div>
         <div class="meta">
           <div class="fname" title="${esc(f.name)}">${esc(f.name)}</div>
           <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}</div>
         </div>
         <div class="actions">
+          ${canPreview ? `<button class="btn" onclick="preview('${f.id}','${k.tag}')">预览</button>` : ""}
           <button class="btn primary" onclick="copyLink('${f.id}')">复制链接</button>
           <a href="/f/${f.id}"><button class="btn">下载</button></a>
           <form method="post" action="/delete/${f.id}" style="display:inline" onsubmit="return confirm('删除这个文件？')">
@@ -183,6 +186,16 @@ async function renderHome(): Promise<Response> {
   footer { text-align: center; color: #3f5a6b; font-size: 12px; margin-top: 20px; line-height: 1.9; padding-bottom: 14px; }
   #toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(20px); background: #04140b; color: var(--green); border: 1px solid rgba(0,255,157,.55); padding: 10px 18px; border-radius: 6px; font-size: 13.5px; opacity: 0; pointer-events: none; transition: all .25s; max-width: 90vw; text-align: center; box-shadow: 0 0 20px rgba(0,255,157,.25); z-index: 60; }
   #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .pv-overlay { position: fixed; inset: 0; background: rgba(2,6,10,.82); backdrop-filter: blur(3px); z-index: 70; display: flex; align-items: center; justify-content: center; padding: 18px; }
+  .pv-win { width: min(880px, 100%); max-height: 92vh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; box-shadow: 0 0 0 1px rgba(0,255,157,.08), 0 24px 60px rgba(0,0,0,.6); }
+  .pv-close { margin-left: auto; background: transparent; border: 1px solid var(--line); color: var(--text); width: 26px; height: 26px; border-radius: 6px; cursor: pointer; font-size: 15px; line-height: 1; }
+  .pv-close:hover { border-color: var(--red); color: var(--red); }
+  .pv-body { overflow: auto; display: flex; align-items: center; justify-content: center; background: #04070b; min-height: 200px; }
+  .pv-body img { max-width: 100%; max-height: 78vh; display: block; }
+  .pv-body video { width: 100%; max-height: 78vh; display: block; background: #000; }
+  .pv-body audio { width: 92%; margin: 28px 0; }
+  .pv-body iframe { width: 100%; height: 76vh; border: 0; background: #fff; }
+  .pv-body pre { width: 100%; max-height: 76vh; overflow: auto; padding: 16px 18px; font-size: 12.5px; line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word; text-align: left; }
   @media (max-width: 640px) {
     .card { flex-wrap: wrap; }
     .actions { width: 100%; }
@@ -236,6 +249,16 @@ async function renderHome(): Promise<Response> {
   </div>
 </div>
 <div id="toast"></div>
+<div id="preview" class="pv-overlay" style="display:none">
+  <div class="pv-win">
+    <div class="term-bar">
+      <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+      <span class="term-title" id="pv-title">preview</span>
+      <button class="pv-close" onclick="closePreview()" title="关闭">×</button>
+    </div>
+    <div class="pv-body" id="pv-body"></div>
+  </div>
+</div>
 <script>
   const drop = document.getElementById('drop');
   const input = document.getElementById('file');
@@ -286,6 +309,32 @@ async function renderHome(): Promise<Response> {
     const url = location.origin + '/f/' + id;
     navigator.clipboard.writeText(url).then(() => showToast('[OK] 链接已复制，发给别人就能下载'));
   }
+  function preview(id, tag) {
+    const card = document.querySelector('[data-id="' + id + '"]');
+    document.getElementById('pv-title').textContent = card ? card.querySelector('.fname').textContent : 'preview';
+    const body = document.getElementById('pv-body');
+    const url = '/view/' + id;
+    if (tag === 'IMG') body.innerHTML = '<img src="' + url + '">';
+    else if (tag === 'VID') body.innerHTML = '<video src="' + url + '" controls></video>';
+    else if (tag === 'AUD') body.innerHTML = '<audio src="' + url + '" controls></audio>';
+    else if (tag === 'PDF') body.innerHTML = '<iframe src="' + url + '"></iframe>';
+    else {
+      body.innerHTML = '<pre>加载中…</pre>';
+      fetch(url).then(r => r.text()).then(t => {
+        body.innerHTML = '';
+        const pre = document.createElement('pre');
+        pre.textContent = t.slice(0, 100000) + (t.length > 100000 ? '\\n…（太长，只显示前 100KB）' : '');
+        body.appendChild(pre);
+      }).catch(() => { body.innerHTML = '<pre>[ERROR] 预览加载失败</pre>'; });
+    }
+    document.getElementById('preview').style.display = 'flex';
+  }
+  function closePreview() {
+    document.getElementById('preview').style.display = 'none';
+    document.getElementById('pv-body').innerHTML = '';
+  }
+  document.getElementById('preview').addEventListener('click', (e) => { if (e.target.id === 'preview') closePreview(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePreview(); });
 </script>
 </body>
 </html>`;
@@ -346,7 +395,7 @@ async function handleUpload(req: Request): Promise<Response> {
   return Response.json({ id, url: "/f/" + id });
 }
 
-async function handleDownload(id: string): Promise<Response> {
+async function handleDownload(id: string, req: Request, inline: boolean): Promise<Response> {
   const rows = (await sql`SELECT name, mime, size FROM file_meta WHERE id = ${id}`) as {
     name: string;
     mime: string;
@@ -356,12 +405,41 @@ async function handleDownload(id: string): Promise<Response> {
   const f = rows[0]!;
   const obj = s3.file(id);
   if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
+  const total = Number(f.size);
+  // /f/ 是下载（attachment），/view/ 是预览（inline，浏览器直接打开）
+  const disposition = `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
+  // 视频预览要能拖进度条，浏览器会发 Range 请求，只返回请求的那一段
+  const range = req.headers.get("range");
+  const m = range?.match(/^bytes=(\d*)-(\d*)$/);
+  if (m && total > 0) {
+    let start = m[1] ? Number(m[1]) : 0;
+    let end = m[2] ? Number(m[2]) : total - 1;
+    if (m[1] === "" && m[2]) {
+      start = Math.max(0, total - Number(m[2]));
+      end = total - 1;
+    }
+    end = Math.min(end, total - 1);
+    if (start > end || start >= total) {
+      return new Response(null, { status: 416, headers: { "content-range": `bytes */${total}` } });
+    }
+    return new Response(obj.slice(start, end + 1).stream(), {
+      status: 206,
+      headers: {
+        "content-type": f.mime,
+        "content-length": String(end - start + 1),
+        "content-range": `bytes ${start}-${end}/${total}`,
+        "accept-ranges": "bytes",
+        "content-disposition": disposition,
+      },
+    });
+  }
   // 流式下载：边从桶里读边发给浏览器，大文件不占内存
   return new Response(obj.stream(), {
     headers: {
       "content-type": f.mime,
-      "content-length": String(f.size),
-      "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+      "content-length": String(total),
+      "accept-ranges": "bytes",
+      "content-disposition": disposition,
     },
   });
 }
@@ -379,7 +457,8 @@ Bun.serve({
     try {
       if (req.method === "GET" && url.pathname === "/") return await renderHome();
       if (req.method === "POST" && url.pathname === "/upload") return await handleUpload(req);
-      if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3));
+      if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
+      if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, true);
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
         const id = url.pathname.slice(8);
         await sql`DELETE FROM file_meta WHERE id = ${id}`;
