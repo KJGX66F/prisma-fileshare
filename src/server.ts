@@ -35,6 +35,25 @@ function unlockToken(id: string, pwHash: string): string {
   return new Bun.CryptoHasher("sha256").update(`${id}:${pwHash}`).digest("hex");
 }
 
+// 网站登录密码（可选）：存在数据库里，在首页就能设置/修改，不用改代码。
+// 设置后只有输对密码的人能打开首页、上传、删除；分享链接照常给别人打开，不受影响。
+await sql`CREATE TABLE IF NOT EXISTS site_config (key TEXT PRIMARY KEY, value TEXT)`;
+let adminPwHash: string | null = null;
+async function loadAdminPw() {
+  const rows = (await sql`SELECT value FROM site_config WHERE key = 'admin_password'`) as { value: string }[];
+  adminPwHash = rows.length ? rows[0]!.value : null;
+}
+await loadAdminPw();
+function adminToken(): string {
+  return new Bun.CryptoHasher("sha256").update(`admin:${adminPwHash}`).digest("hex");
+}
+function isAuthed(req: Request): boolean {
+  if (!adminPwHash) return true;
+  const cookie = req.headers.get("cookie") ?? "";
+  const token = cookie.match(/fs_admin=([a-f0-9]+)/)?.[1];
+  return token === adminToken();
+}
+
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
@@ -76,7 +95,8 @@ async function listFiles(): Promise<FileRow[]> {
   `) as FileRow[];
 }
 
-async function renderHome(): Promise<Response> {
+async function renderHome(url?: URL): Promise<Response> {
+  const pwErr = url?.searchParams.has("pwerr") ?? false;
   const files = await listFiles();
   const total = files.reduce((s, f) => s + Number(f.size), 0);
   // 每个方块约 500MB，最多 20 格（约 10GB），只做视觉参考
@@ -230,6 +250,7 @@ async function renderHome(): Promise<Response> {
     <div class="term-bar">
       <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
       <span class="term-title">guest@fileshare: ~/share — bash</span>
+      ${adminPwHash ? `<form method="post" action="/logout" style="margin-left:auto"><button class="btn" type="submit">退出登录</button></form>` : ""}
     </div>
     <div class="term-body">
       <div class="prompt"><span class="user">guest@fileshare</span>:<span class="path">~/share</span>$ ./fileshare --serve</div>
@@ -254,6 +275,16 @@ async function renderHome(): Promise<Response> {
         <span>[LOCK] 分享密码（可选）</span>
         <input id="pw" type="text" placeholder="留空 = 无密码，点开链接就能下载；填了密码，别人打开链接要先输密码">
       </div>
+
+      <div class="pwrow">
+        <span>[ADMIN] 网站登录密码</span>
+        <form method="post" action="/set-password" style="display:flex;gap:8px;flex:1;min-width:0">
+          ${adminPwHash ? `<input name="old" type="password" placeholder="当前密码">` : ""}
+          <input name="new" type="password" placeholder="${adminPwHash ? "新密码（留空 = 取消登录密码）" : "设置后打开首页要先登录，部署完先自己设好"}">
+          <button class="btn" type="submit">${adminPwHash ? "修改" : "设置"}</button>
+        </form>
+      </div>
+      ${pwErr ? `<div class="pwrow" style="color:var(--red)">[ERROR] 当前密码不对，没改成</div>` : ""}
 
       <div id="progress">
         <div class="pname" id="pname"></div>
@@ -500,6 +531,85 @@ async function handleComplete(req: Request): Promise<Response> {
   return Response.json({ id, url: `/f/${id}` });
 }
 
+// 网站登录页：设了登录密码后，没登录的人打开首页先看到这个
+function renderLoginPage(wrong = false): Response {
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · 文件分享站</title>
+<style>
+  body { margin:0; min-height:100vh; background:#04070b; color:#c8f7e3; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; display:flex; align-items:center; justify-content:center; padding:18px; box-sizing:border-box; }
+  .win { width:min(460px,100%); background:#08131a; border:1px solid #123527; border-radius:10px; overflow:hidden; box-shadow:0 24px 60px rgba(0,0,0,.6); }
+  .bar { display:flex; align-items:center; gap:7px; padding:10px 14px; border-bottom:1px solid #123527; font-size:12px; color:#7fae9c; }
+  .dot { width:11px; height:11px; border-radius:50%; } .r{background:#ff5f57}.y{background:#febc2e}.g{background:#28c840}
+  .body { padding:26px 22px 30px; text-align:center; }
+  .big { color:#00ff9d; font-size:17px; margin-bottom:8px; }
+  .sub { color:#7fae9c; font-size:12.5px; margin-bottom:20px; }
+  input { width:100%; box-sizing:border-box; background:#04070b; border:1px solid #123527; border-radius:6px; color:#c8f7e3; padding:11px 12px; font:inherit; text-align:center; outline:none; }
+  input:focus { border-color:#00ff9d; }
+  button { margin-top:14px; width:100%; background:#00ff9d; color:#04140c; border:0; border-radius:6px; padding:11px; font:inherit; font-weight:700; cursor:pointer; }
+  .err { color:#ff6b6b; font-size:12px; margin-top:12px; min-height:16px; }
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span>guest@fileshare: ~/share — bash</span></div>
+  <div class="body">
+    <div class="big">[LOGIN] 文件分享站</div>
+    <div class="sub">输入登录密码后才能管理文件</div>
+    <form method="post" action="/login">
+      <input type="password" name="password" placeholder="登录密码" autofocus>
+      <button type="submit">登录</button>
+    </form>
+    <div class="err">${wrong ? "[ERROR] 密码不对，再试一次" : ""}</div>
+  </div>
+</div>
+</body>
+</html>`;
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+async function handleLogin(req: Request): Promise<Response> {
+  const form = await req.formData().catch(() => null);
+  const pw = String(form?.get("password") ?? "");
+  if (!adminPwHash || hashPassword(pw) !== adminPwHash) return renderLoginPage(true);
+  return new Response(null, {
+    status: 303,
+    headers: { location: "/", "set-cookie": `fs_admin=${adminToken()}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax` },
+  });
+}
+
+// 设置/修改网站登录密码：没设过就直接设（部署完先自己打开设好）；设过要先输对旧密码；新密码留空 = 取消
+async function handleSetPassword(req: Request): Promise<Response> {
+  if (adminPwHash && !isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+  const form = await req.formData().catch(() => null);
+  const oldPw = String(form?.get("old") ?? "");
+  const newPw = String(form?.get("new") ?? "");
+  if (adminPwHash && hashPassword(oldPw) !== adminPwHash) {
+    return Response.redirect(new URL("/?pwerr=1", req.url), 303);
+  }
+  if (newPw) {
+    adminPwHash = hashPassword(newPw);
+    await sql`INSERT INTO site_config (key, value) VALUES ('admin_password', ${adminPwHash}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    return new Response(null, {
+      status: 303,
+      headers: { location: "/", "set-cookie": `fs_admin=${adminToken()}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax` },
+    });
+  }
+  adminPwHash = null;
+  await sql`DELETE FROM site_config WHERE key = 'admin_password'`;
+  return Response.redirect(new URL("/", req.url), 303);
+}
+
+function handleLogout(): Response {
+  return new Response(null, {
+    status: 303,
+    headers: { location: "/", "set-cookie": "fs_admin=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax" },
+  });
+}
+
 // 有密码的文件，打开链接先看到这个输密码的页面
 function renderPasswordPage(id: string, name: string, wrong = false): Response {
   const html = `<!DOCTYPE html>
@@ -690,14 +800,20 @@ Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
     try {
-      if (req.method === "GET" && url.pathname === "/") return await renderHome();
-      if (req.method === "POST" && url.pathname === "/upload") return await handleUpload(req);
-      if (req.method === "POST" && url.pathname === "/upload-url") return await handleUploadUrl(req);
-      if (req.method === "POST" && url.pathname === "/complete") return await handleComplete(req);
+      // 登录/退出/设密码不设防（设密码时函数内部会校验旧密码）；分享链接（/f/、/view/、/unlock/）也不设防，别人点开就能看
+      if (req.method === "POST" && url.pathname === "/login") return await handleLogin(req);
+      if (req.method === "POST" && url.pathname === "/logout") return handleLogout();
+      if (req.method === "POST" && url.pathname === "/set-password") return await handleSetPassword(req);
+      // 管理区（首页、上传、删除）要先登录；没设登录密码时 isAuthed 直接放行
+      if (req.method === "GET" && url.pathname === "/") return isAuthed(req) ? await renderHome(url) : renderLoginPage();
+      if (req.method === "POST" && url.pathname === "/upload") return isAuthed(req) ? await handleUpload(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/upload-url") return isAuthed(req) ? await handleUploadUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/complete") return isAuthed(req) ? await handleComplete(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
       if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, true);
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
+        if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
         const id = url.pathname.slice(8);
         await sql`DELETE FROM file_meta WHERE id = ${id}`;
         await s3.delete(id);
