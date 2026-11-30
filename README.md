@@ -1,5 +1,8 @@
 # 文件分享站（Prisma Compute 免费版）
 
+> [!IMPORTANT]
+> 📺 **视频教程（跟着视频一步步搭，全程点鼠标）**：[纯小白必收藏！0元搭建私人网盘，免绑卡、免买服务器，GitHub自动部署](https://www.youtube.com/watch?v=r0KB9jQDzjA)
+
 一个跑在 [Prisma Compute](https://www.prisma.io/compute) 免费档上的文件分享站：上传文件生成分享链接，别人点开就能下载。文件存在 Prisma 桶存储（S3）里，文件名等信息存在自带的 Postgres 里，不用自己买服务器，不用绑卡。
 
 免费档额度（每月重置）：100 万次请求、360 GB·小时内存、4 个活跃 vCPU·小时、10GB 出站流量；文件存在桶存储里（免费额度官方未公布），不占数据库 2GB。额度用完应用会暂停到下月，不会扣费。
@@ -35,3 +38,14 @@ npm install
 npm run build
 npx prisma dev
 ```
+
+## 问题与建议（在 GitHub 反馈）
+
+部署卡住了、用着有问题，或者有优化建议（想要什么新功能、哪里不好用），都欢迎到 GitHub 反馈，小白也能提：
+
+1. 打开本仓库页面 https://github.com/KJGX66F/prisma-fileshare ，登录你的 GitHub 账号（没有就先免费注册一个）。
+2. 点仓库上方的 **Issues** 标签，再点绿色的 **New issue** 按钮。
+3. 标题一句话说清问题，正文写清：你做了什么、出现了什么、最好附一张截图。提建议就写清想要什么功能、用来做什么。
+4. 点 **Submit new issue** 提交，作者看到会回复。
+
+提之前可以先翻一下已有的 Issues，看看是不是已经有人提过、已经有答复了。
