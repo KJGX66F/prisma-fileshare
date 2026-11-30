@@ -49,3 +49,7 @@ npx prisma dev
 4. 点 **Submit new issue** 提交，作者看到会回复。
 
 提之前可以先翻一下已有的 Issues，看看是不是已经有人提过、已经有答复了。
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=KJGX66F/prisma-fileshare&type=Date)](https://star-history.com/#KJGX66F/prisma-fileshare&Date)
