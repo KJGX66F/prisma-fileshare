@@ -3,6 +3,7 @@
 // 上传生成分享链接，别人点开就能下载。
 import { SQL } from "bun";
 import service from "./service.ts";
+import { PREVIEW_LIBS, PREVIEW_CSS, PREVIEW_JS, previewKind, mimeFor, needsSandbox } from "./preview.ts";
 
 const { db, store } = service.load();
 const sql = new SQL({ url: db.url, max: 1, idleTimeout: 10, prepare: false });
@@ -77,12 +78,12 @@ function newId(): string {
 // 按扩展名给文件分个类，页面上显示不同颜色的标签
 function fileKind(name: string): { tag: string; cls: string } {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"].includes(ext)) return { tag: "IMG", cls: "img" };
-  if (["mp4", "mov", "mkv", "webm", "avi"].includes(ext)) return { tag: "VID", cls: "vid" };
-  if (["mp3", "wav", "flac", "ogg", "m4a"].includes(ext)) return { tag: "AUD", cls: "aud" };
-  if (["zip", "rar", "7z", "tar", "gz"].includes(ext)) return { tag: "ZIP", cls: "zip" };
+  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif", "heic", "heif", "tif", "tiff"].includes(ext)) return { tag: "IMG", cls: "img" };
+  if (["mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp"].includes(ext)) return { tag: "VID", cls: "vid" };
+  if (["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "flac"].includes(ext)) return { tag: "AUD", cls: "aud" };
+  if (["zip", "rar", "7z", "tar", "gz", "epub"].includes(ext)) return { tag: "ZIP", cls: "zip" };
   if (["pdf"].includes(ext)) return { tag: "PDF", cls: "pdf" };
-  if (["doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md"].includes(ext)) return { tag: "DOC", cls: "doc" };
+  if (["doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "json", "log"].includes(ext)) return { tag: "DOC", cls: "doc" };
   if (["exe", "msi", "dmg", "apk"].includes(ext)) return { tag: "APP", cls: "app" };
   return { tag: "BIN", cls: "gen" };
 }
@@ -105,20 +106,22 @@ async function renderHome(url?: URL): Promise<Response> {
   const cards = files
     .map((f) => {
       const k = fileKind(f.name);
-      // 图片/视频/音频/PDF/文本可以在页面里直接预览
-      const canPreview = ["IMG", "VID", "AUD", "PDF"].includes(k.tag) || f.mime.startsWith("text/");
+      // 图片/视频/音频/PDF/Office/压缩包/电子书/文本都可以在页面里直接预览
+      const pkind = previewKind(f.name, f.mime);
+      const canPreview = pkind !== "none";
       // 旧版密码存的是哈希（64 位十六进制），看不到原文；新版存明文，点小眼睛能看
       const legacyPw = f.password && /^[a-f0-9]{64}$/.test(f.password);
       const pwDisplay = legacyPw ? "（旧版加密存储，看不到原文，改一次就能看了）" : (f.password ?? "");
-      return `<div class="card" data-id="${f.id}" data-locked="${f.password ? "1" : "0"}">
+      return `<div class="card" data-id="${f.id}" data-locked="${f.password ? "1" : "0"}" data-name="${esc(f.name)}" data-kind="${pkind}" data-size="${Number(f.size)}">
         <div class="tag ${k.cls}">[${k.tag}]</div>
         <div class="meta">
           <div class="fname" title="${esc(f.name)}">${esc(f.name)}</div>
           <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}${f.password ? " · 🔒 密码保护" : ""} <span class="pwshow" id="pw-${f.id}" style="display:none">密码：${esc(pwDisplay)}</span></div>
         </div>
         <div class="actions">
-          ${canPreview ? `<button class="btn" onclick="preview('${f.id}','${k.tag}')">预览</button>` : ""}
+          ${canPreview ? `<button class="btn" onclick="preview('${f.id}')">预览</button>` : ""}
           <button class="btn primary" onclick="copyLink('${f.id}')">复制链接</button>
+          <button class="btn" onclick="copyDirectLink('${f.id}')" title="复制直接下载链接，点开就下载，不进预览页">复制直链</button>
           <a href="/f/${f.id}?dl=1"><button class="btn">下载</button></a>
           ${f.password
             ? `<button class="btn" onclick="togglePw('${f.id}')" title="查看密码">👁</button><button class="btn" onclick="setFilePassword('${f.id}', true)">改密码</button>`
@@ -242,6 +245,7 @@ async function renderHome(url?: URL): Promise<Response> {
   .pv-lock input { background: #04070b; border: 1px solid var(--line); border-radius: 6px; color: var(--text); padding: 9px 12px; font: inherit; outline: none; width: min(280px, 80%); text-align: center; }
   .pv-lock input:focus { border-color: var(--green); }
   .pv-lock .err { color: var(--red); font-size: 12px; min-height: 18px; margin-top: 10px; }
+  ${PREVIEW_CSS}
   @media (max-width: 640px) {
     .card { flex-wrap: wrap; }
     .actions { width: 100%; }
@@ -316,6 +320,7 @@ async function renderHome(url?: URL): Promise<Response> {
     <div class="pv-body" id="pv-body"></div>
   </div>
 </div>
+<script>${PREVIEW_JS}</script>
 <script>
   const drop = document.getElementById('drop');
   const input = document.getElementById('file');
@@ -396,6 +401,10 @@ async function renderHome(url?: URL): Promise<Response> {
     const url = location.origin + '/f/' + id;
     navigator.clipboard.writeText(url).then(() => showToast('[OK] 链接已复制，发给别人就能下载'));
   }
+  function copyDirectLink(id) {
+    const url = location.origin + '/f/' + id + '?dl=1';
+    navigator.clipboard.writeText(url).then(() => showToast('[OK] 直链已复制，点开直接下载'));
+  }
   function togglePw(id) {
     const el = document.getElementById('pw-' + id);
     el.style.display = el.style.display === 'none' ? 'inline' : 'none';
@@ -407,7 +416,7 @@ async function renderHome(url?: URL): Promise<Response> {
     if (r.ok) { showToast('[OK] 密码已更新'); setTimeout(() => location.reload(), 500); }
     else showToast('[ERROR] 设置失败');
   }
-  function preview(id, tag) {
+  function preview(id) {
     const card = document.querySelector('[data-id="' + id + '"]');
     document.getElementById('pv-title').textContent = card ? card.querySelector('.fname').textContent : 'preview';
     document.getElementById('preview').style.display = 'flex';
@@ -420,29 +429,17 @@ async function renderHome(url?: URL): Promise<Response> {
       input.addEventListener('keydown', async (e) => {
         if (e.key !== 'Enter') return;
         const r = await fetch('/unlock/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: input.value }) });
-        if (r.ok) loadPreview(id, tag);
+        if (r.ok) loadPreview(id);
         else document.getElementById('pv-err').textContent = '[ERROR] 密码不对，再试一次';
       });
       return;
     }
-    loadPreview(id, tag);
+    loadPreview(id);
   }
-  function loadPreview(id, tag) {
+  function loadPreview(id) {
+    const card = document.querySelector('[data-id="' + id + '"]');
     const body = document.getElementById('pv-body');
-    const url = '/view/' + id;
-    if (tag === 'IMG') body.innerHTML = '<img src="' + url + '">';
-    else if (tag === 'VID') body.innerHTML = '<video src="' + url + '" controls></video>';
-    else if (tag === 'AUD') body.innerHTML = '<audio src="' + url + '" controls></audio>';
-    else if (tag === 'PDF') body.innerHTML = '<iframe src="' + url + '"></iframe>';
-    else {
-      body.innerHTML = '<pre>加载中…</pre>';
-      fetch(url).then(r => r.text()).then(t => {
-        body.innerHTML = '';
-        const pre = document.createElement('pre');
-        pre.textContent = t.slice(0, 100000) + (t.length > 100000 ? '\\n…（太长，只显示前 100KB）' : '');
-        body.appendChild(pre);
-      }).catch(() => { body.innerHTML = '<pre>[ERROR] 预览加载失败</pre>'; });
-    }
+    renderPreview(body, card.dataset.name, card.dataset.kind, '/view/' + id, Number(card.dataset.size));
   }
   function closePreview() {
     document.getElementById('preview').style.display = 'none';
@@ -465,7 +462,7 @@ async function handleUpload(req: Request): Promise<Response> {
     return Response.json({ error: "没有收到文件" }, { status: 400 });
   }
   const name = decodeURIComponent(rawName);
-  const mime = req.headers.get("x-file-type") || "application/octet-stream";
+  const mime = mimeFor(name, req.headers.get("x-file-type") || "");
   const declared = Number(req.headers.get("content-length") || 0);
   if (declared > MAX_FILE_SIZE) {
     return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
@@ -532,7 +529,7 @@ async function handleComplete(req: Request): Promise<Response> {
   const obj = s3.file(id);
   if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
   const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
-  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size})`;
+  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${mimeFor(name, body.type || "")}, ${size})`;
   return Response.json({ id, url: `/f/${id}` });
 }
 
@@ -692,15 +689,11 @@ async function handleUnlock(id: string, req: Request): Promise<Response> {
 // 分享链接打开的页面：先预览，再决定要不要下载（带 ?dl=1 才是直接下载）
 function renderSharePage(id: string, f: { name: string; mime: string; size: number; created_at: string }): Response {
   const k = fileKind(f.name);
-  const canPreview = ["IMG", "VID", "AUD", "PDF"].includes(k.tag) || f.mime.startsWith("text/");
-  const view = `/view/${id}`;
-  let previewHtml: string;
-  if (k.tag === "IMG") previewHtml = `<img src="${view}">`;
-  else if (k.tag === "VID") previewHtml = `<video src="${view}" controls></video>`;
-  else if (k.tag === "AUD") previewHtml = `<audio src="${view}" controls></audio>`;
-  else if (k.tag === "PDF") previewHtml = `<iframe src="${view}"></iframe>`;
-  else if (canPreview) previewHtml = `<pre id="txt">加载中…</pre><script>fetch('${view}').then(r=>r.text()).then(t=>{document.getElementById('txt').textContent=t.slice(0,100000)+(t.length>100000?'\\n…（太长，只显示前 100KB）':'')}).catch(()=>{document.getElementById('txt').textContent='[ERROR] 预览加载失败'})</script>`;
-  else previewHtml = `<div class="noprev"><div class="tag ${k.cls}">[${k.tag}]</div><div>这个文件不能在线预览，点下面按钮下载</div></div>`;
+  const pkind = previewKind(f.name, f.mime);
+  const canPreview = pkind !== "none";
+  const previewHtml = canPreview
+    ? `<div id="pv" style="width:100%"></div>`
+    : `<div class="noprev"><div class="tag ${k.cls}">[${k.tag}]</div><div>这个文件不能在线预览，点下面按钮下载</div></div>`;
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -725,6 +718,7 @@ function renderSharePage(id: string, f: { name: string; mime: string; size: numb
   .noprev .tag { display:inline-block; border:1px solid #123527; border-radius:6px; padding:6px 10px; color:#00ff9d; margin-bottom:12px; }
   .dl { display:block; margin-top:16px; background:#00ff9d; color:#04140c; text-align:center; text-decoration:none; border-radius:6px; padding:12px; font-weight:700; }
   .foot { text-align:center; color:#5b7d6f; font-size:11px; margin-top:14px; }
+  ${PREVIEW_CSS}
 </style>
 </head>
 <body>
@@ -735,6 +729,7 @@ function renderSharePage(id: string, f: { name: string; mime: string; size: numb
     <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}</div>
     <div class="prev">${previewHtml}</div>
     <a class="dl" href="/f/${id}?dl=1">[↓] 下载文件</a>
+    ${canPreview ? `<script>${PREVIEW_JS}</script><script>renderPreview(document.getElementById('pv'), ${JSON.stringify(f.name)}, ${JSON.stringify(pkind)}, '/view/${id}', ${Number(f.size)});</script>` : ""}
     <div class="foot">// 由文件分享站提供 · 知道链接的人都能打开</div>
   </div>
 </div>
@@ -767,6 +762,10 @@ async function handleDownload(id: string, req: Request, inline: boolean): Promis
   // 分享链接（/f/ 不带 dl）打开的是预览页；带 ?dl=1 或 /view/ 才真正传文件
   if (!inline && !new URL(req.url).searchParams.has("dl")) return renderSharePage(id, f);
   const total = Number(f.size);
+  const contentType = mimeFor(f.name, f.mime);
+  const sandboxHeaders: Record<string, string> = inline && needsSandbox(f.name, contentType)
+    ? { "content-security-policy": "sandbox", "x-content-type-options": "nosniff" }
+    : {};
   // /f/ 是下载（attachment），/view/ 是预览（inline，浏览器直接打开）
   const disposition = `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
   // 视频预览要能拖进度条，浏览器会发 Range 请求，只返回请求的那一段
@@ -786,7 +785,8 @@ async function handleDownload(id: string, req: Request, inline: boolean): Promis
     return new Response(obj.slice(start, end + 1).stream(), {
       status: 206,
       headers: {
-        "content-type": f.mime,
+        "content-type": contentType,
+      ...sandboxHeaders,
         "content-length": String(end - start + 1),
         "content-range": `bytes ${start}-${end}/${total}`,
         "accept-ranges": "bytes",
@@ -797,7 +797,8 @@ async function handleDownload(id: string, req: Request, inline: boolean): Promis
   // 流式下载：边从桶里读边发给浏览器，大文件不占内存
   return new Response(obj.stream(), {
     headers: {
-      "content-type": f.mime,
+      "content-type": contentType,
+      ...sandboxHeaders,
       "content-length": String(total),
       "accept-ranges": "bytes",
       "content-disposition": disposition,
@@ -817,6 +818,11 @@ Bun.serve({
     const url = new URL(req.url);
     try {
       // 登录/退出/设密码不设防（设密码时函数内部会校验旧密码）；分享链接（/f/、/view/、/unlock/）也不设防，别人点开就能看
+      if (req.method === "GET" && url.pathname.startsWith("/preview-lib/")) {
+        const lib = PREVIEW_LIBS[url.pathname.slice(13)];
+        if (!lib) return new Response("Not Found", { status: 404 });
+        return new Response(lib, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=86400" } });
+      }
       if (req.method === "POST" && url.pathname === "/login") return await handleLogin(req);
       if (req.method === "POST" && url.pathname === "/logout") return handleLogout();
       if (req.method === "POST" && url.pathname === "/set-password") return await handleSetPassword(req);
