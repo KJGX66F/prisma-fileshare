@@ -757,12 +757,25 @@ async function handleDownload(id: string, req: Request, inline: boolean): Promis
       return renderPasswordPage(id, f.name);
     }
   }
-  const obj = s3.file(id);
-  if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
   // 分享链接（/f/ 不带 dl）打开的是预览页；带 ?dl=1 或 /view/ 才真正传文件
   if (!inline && !new URL(req.url).searchParams.has("dl")) return renderSharePage(id, f);
   const total = Number(f.size);
   const contentType = mimeFor(f.name, f.mime);
+  // 下载（?dl=1）和视频/音频预览直达桶：服务器只校验密码（上面已做），
+  // 然后把浏览器转到桶存储的临时地址（1 小时过期），文件不再经服务器转发，
+  // 下载弹窗更快、视频拖进度条和缓冲也少绕一圈。文档等其他预览仍走下面的服务器转发。
+  const pkind = previewKind(f.name, f.mime);
+  if (!inline || pkind === "video" || pkind === "audio") {
+    const url = s3.file(id).presign({
+      method: "GET",
+      expiresIn: 3600,
+      type: contentType,
+      contentDisposition: `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+    });
+    return new Response(null, { status: 302, headers: { location: url, "cache-control": "no-store" } });
+  }
+  const obj = s3.file(id);
+  if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
   const sandboxHeaders: Record<string, string> = inline && needsSandbox(f.name, contentType)
     ? { "content-security-policy": "sandbox", "x-content-type-options": "nosniff" }
     : {};
