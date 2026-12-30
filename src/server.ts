@@ -761,28 +761,38 @@ async function handleDownload(id: string, req: Request, inline: boolean): Promis
   if (!inline && !new URL(req.url).searchParams.has("dl")) return renderSharePage(id, f);
   const total = Number(f.size);
   const contentType = mimeFor(f.name, f.mime);
-  // 下载（?dl=1）和视频/音频预览直达桶：服务器只校验密码（上面已做），
-  // 然后把浏览器转到桶存储的临时地址（1 小时过期），文件不再经服务器转发，
-  // 下载弹窗更快、视频拖进度条和缓冲也少绕一圈。文档等其他预览仍走下面的服务器转发。
+  // 视频/音频预览直达桶：服务器只校验密码（上面已做），然后把播放器转到
+  // 桶存储的临时地址（1 小时过期），拖进度条和缓冲少绕一圈。
+  // 下载（?dl=1）不走直达桶：大文件境外单连接容易断，跳转后浏览器对不上
+  // 续传记录、只能重下；下载改走下面的服务器转发 + 断点续传标记，
+  // 断了点浏览器的「继续」能从断点接着下。文档等其他预览也走服务器转发。
   const pkind = previewKind(f.name, f.mime);
-  if (!inline || pkind === "video" || pkind === "audio") {
+  if (inline && (pkind === "video" || pkind === "audio")) {
     const url = s3.file(id).presign({
       method: "GET",
       expiresIn: 3600,
       type: contentType,
-      contentDisposition: `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+      contentDisposition: `inline; filename*=UTF-8''${encodeURIComponent(f.name)}`,
     });
     return new Response(null, { status: 302, headers: { location: url, "cache-control": "no-store" } });
   }
   const obj = s3.file(id);
-  if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
+  // 下载不做桶检查（少一次往返、弹窗快些，数据库有记录就直接传）；
+  // 文档预览保留检查，文件丢了给明确提示而不是解析报错。
+  if (inline && !(await obj.exists())) return new Response("文件不存在", { status: 404 });
+  // 断点续传标记：ETag 是文件指纹，浏览器续传时带回来核对，对得上才从断点续。
+  const etag = `"${id}-${total}"`;
+  const lastModified = new Date(f.created_at).toUTCString();
+  const resumeHeaders = { etag, "last-modified": lastModified, "accept-ranges": "bytes" };
   const sandboxHeaders: Record<string, string> = inline && needsSandbox(f.name, contentType)
     ? { "content-security-policy": "sandbox", "x-content-type-options": "nosniff" }
     : {};
   // /f/ 是下载（attachment），/view/ 是预览（inline，浏览器直接打开）
   const disposition = `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
-  // 视频预览要能拖进度条，浏览器会发 Range 请求，只返回请求的那一段
-  const range = req.headers.get("range");
+  // 断点续传/拖进度条都靠 Range：只返回请求的那一段。
+  // 续传会带 If-Range 指纹，指纹对不上（文件换过）就忽略 Range、整文件重发。
+  const ifRange = req.headers.get("if-range");
+  const range = !ifRange || ifRange === etag || ifRange === lastModified ? req.headers.get("range") : null;
   const m = range?.match(/^bytes=(\d*)-(\d*)$/);
   if (m && total > 0) {
     let start = m[1] ? Number(m[1]) : 0;
@@ -800,9 +810,9 @@ async function handleDownload(id: string, req: Request, inline: boolean): Promis
       headers: {
         "content-type": contentType,
       ...sandboxHeaders,
+      ...resumeHeaders,
         "content-length": String(end - start + 1),
         "content-range": `bytes ${start}-${end}/${total}`,
-        "accept-ranges": "bytes",
         "content-disposition": disposition,
       },
     });
@@ -812,8 +822,8 @@ async function handleDownload(id: string, req: Request, inline: boolean): Promis
     headers: {
       "content-type": contentType,
       ...sandboxHeaders,
+      ...resumeHeaders,
       "content-length": String(total),
-      "accept-ranges": "bytes",
       "content-disposition": disposition,
     },
   });
